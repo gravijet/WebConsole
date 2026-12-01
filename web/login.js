@@ -45,12 +45,11 @@ async function submit(form, errEl, url, body) {
   errEl.textContent = '';
   try {
     const r = await post(url, body);
-    if (r.ok) { location.replace('/'); return; }
-    if (r.status === 401 && r.error === 'totp_required') {
+    if (r.totp || (r.status === 401 && r.error === 'totp_required')) {
       $('#l-code-box').classList.remove('hidden');
       $('#l-code').focus();
-      errEl.textContent = 'Passwort richtig. Bitte jetzt den Code aus deiner Authenticator-App eingeben.';
-    } else if (r.status === 429 && r.retry) countdown(errEl, r.retry);
+      errEl.textContent = 'Anmeldung von außerhalb Österreichs: Bitte den Code aus deiner Authenticator-App eingeben.';
+    } else if (r.ok) { location.replace('/'); return; } else if (r.status === 429 && r.retry) countdown(errEl, r.retry);
     else if (r.status === 409 && r.error === 'setup_required') { location.reload(); }
     else errEl.textContent = r.error || 'Das hat nicht geklappt.';
   } catch {

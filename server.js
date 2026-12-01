@@ -71,6 +71,14 @@ function clientIp(req) {
   return (loop && xf ? String(xf).split(',')[0].trim() : ra).slice(0, 64) || 'unknown';
 }
 
+/** two-letter country from Cloudflare (nginx sets X-Country from CF-IPCountry); '' when unknown */
+function clientCountry(req) {
+  const ra = req.socket.remoteAddress || '';
+  if (!(ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1')) return '';
+  const c = String(req.headers['x-country'] || '').toUpperCase();
+  return /^[A-Z]{2}$/.test(c) ? c : '';
+}
+
 function send(req, res, status, body, headers = {}) {
   const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
   const gz = /\bgzip\b/.test(req.headers['accept-encoding'] || '') && buf.length > 1024;
@@ -289,8 +297,10 @@ async function handle(req, res) {
     if (!csrfOk(req)) return json(req, res, { error: 'Ungültige Anfrage.' }, 403);
     let body;
     try { body = await readBody(req); } catch { return json(req, res, { error: 'Ungültige Anfrage.' }, 400); }
-    const r = p === '/auth/login' ? await auth.login(body, { ip, ua }) : await auth.setup(body, { ip, ua });
+    const r = p === '/auth/login' ? await auth.login(body, { ip, ua, country: clientCountry(req) }) : await auth.setup(body, { ip, ua });
     if (r.status === 200) return json(req, res, { ok: true }, 200, { 'Set-Cookie': auth.cookieString(r.token) });
+    // 202: password right, code from abroad still missing; not an error, so fail2ban does not count it
+    if (r.status === 202) return json(req, res, { totp: true }, 202);
     return json(req, res, { error: r.error, retry: r.retry }, r.status, r.retry ? { 'Retry-After': String(r.retry) } : {});
   }
 

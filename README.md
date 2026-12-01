@@ -13,6 +13,13 @@ Only one e-mail address may sign in (`ALLOWED_EMAIL`, default in `lib/auth.js`).
 
     sudo cat /var/lib/server-dash/setup-code.txt      # first time only
 
+Two-factor applies to logins from outside Austria only (country from Cloudflare via nginx `X-Country`; unknown counts as abroad). Abroad without TOTP set up, login is refused, so set it up while in Austria. A login that still needs its code answers 202, so the fail2ban jail `web-login` (counts 401/429) does not count it.
+
+## Security view (Sicherheit)
+- **Angreifer**: every address with failed SSH logins, wrong web passwords or exploit scans (`sec.failed`: SSH journal + `/var/log/nginx/f2b.log`), multi-select, "Alle offenen sperren". Bans go to the fail2ban jail `manuell` (4 weeks); the helper never bans the owner's SSH addresses (accepted logins, 30 days), fail2ban `ignoreip` or the requesting address.
+- **Sperren**: rule per jail and every banned address with multi-select unban. A ban drops the address on every port (iptables INPUT + DOCKER-USER) and every website (nginx 444 via `/etc/nginx/f2b/banned.geo`, works behind Cloudflare).
+- **SSH**: single-use login code for `benj` without a key (`/usr/local/bin/ssh-code`, PAM `ssh-code-check`).
+
 Forgot the password:
 
     sudo /home/benj/ServerDash/bin/reset-auth.sh      # clears password + sessions, new setup code

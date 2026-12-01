@@ -158,7 +158,7 @@ export default {
       try { st = await api.get('/api/totp'); } catch {}
       store.totp = st.enabled;
       tfBox.replaceChildren(
-        h('div', { class: `banner ${st.enabled ? 'ok' : 'warn'}` }, icon(st.enabled ? 'shieldok' : 'shield', 20), h('div', { class: 'grow' }, h('b', null, st.enabled ? 'Zwei-Faktor-Anmeldung ist eingeschaltet' : 'Zwei-Faktor-Anmeldung ist aus'), h('small', null, st.enabled ? `Zum Anmelden und zum Freischalten von Änderungen brauchst du Passwort und Code. ${st.recoveryLeft} Wiederherstellungscodes sind noch übrig.` : 'Dieses Dashboard kann den ganzen Server verändern. Ein zweiter Faktor schützt auch dann, wenn dein Passwort einmal in falsche Hände gerät. Empfohlen.'))),
+        h('div', { class: `banner ${st.enabled ? 'ok' : 'warn'}` }, icon(st.enabled ? 'shieldok' : 'shield', 20), h('div', { class: 'grow' }, h('b', null, st.enabled ? 'Zwei-Faktor-Anmeldung ist eingeschaltet' : 'Zwei-Faktor-Anmeldung ist aus'), h('small', null, st.enabled ? `Bei Anmeldungen außerhalb Österreichs brauchst du Passwort und Code, ebenso zum Freischalten von Änderungen. ${st.recoveryLeft} Wiederherstellungscodes sind noch übrig.` : 'Außerhalb Österreichs ist die Anmeldung erst möglich, wenn der zweite Faktor eingerichtet ist. Richte ihn jetzt ein, solange du in Österreich bist.'))),
         h('div', { class: 'actions' }, st.enabled ? h('button', { type: 'button', class: 'btn danger', onClick: disableTotp }, 'Ausschalten') : h('button', { type: 'button', class: 'btn primary', onClick: enableTotp }, 'Einrichten')));
     }
     async function enableTotp() {

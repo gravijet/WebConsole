@@ -15,9 +15,9 @@ export default {
     let fw = null; let audit = null; let socks = null; let sshD = null; let pk = null; let certs = null; let hours = 24; let busy = false;
     const K = {};
     const mk = (id, label, color, ic) => { K[id] = kpi({ label, color, span: 3, icon: ic }); return K[id].el; };
-    const panes = { check: h('div'), fw: h('div'), f2b: h('div'), ssh: h('div'), ports: h('div') };
-    const t = tabs([{ id: 'check', label: 'Sicherheits-Check' }, { id: 'fw', label: 'Firewall' }, { id: 'f2b', label: 'fail2ban' }, { id: 'ssh', label: 'SSH-Angriffe' }, { id: 'ports', label: 'Offene Ports' }], 'check', (id) => { for (const [k, el] of Object.entries(panes)) el.hidden = k !== id; if (id === 'ssh' && !sshD) loadSsh(); });
-    for (const k of ['fw', 'f2b', 'ssh', 'ports']) panes[k].hidden = true;
+    const panes = { check: h('div'), att: h('div'), f2b: h('div'), fw: h('div'), ssh: h('div'), ports: h('div') };
+    const t = tabs([{ id: 'check', label: 'Sicherheits-Check' }, { id: 'att', label: 'Angreifer' }, { id: 'f2b', label: 'Sperren' }, { id: 'fw', label: 'Firewall' }, { id: 'ssh', label: 'SSH' }, { id: 'ports', label: 'Offene Ports' }], 'check', (id) => { for (const [k, el] of Object.entries(panes)) el.hidden = k !== id; if (id === 'ssh' && !sshD) loadSsh(); if (id === 'att') loadAtt(); });
+    for (const k of ['att', 'fw', 'f2b', 'ssh', 'ports']) panes[k].hidden = true;
 
     // ------------------------------------------------------------ check
     const checkBox = h('div');
@@ -28,14 +28,17 @@ export default {
       if (audit) {
         const s = audit.sshd;
         const rl = s.permitrootlogin;
-        if (rl === 'yes') add('warn', 'SSH: Root-Anmeldung erlaubt', 'Root darf sich direkt per SSH anmelden, auch mit Passwort. Besser: „prohibit-password“ oder „no“ in /etc/ssh/sshd_config.');
+        const onlyUsers = (s.allowusers || '').split(/\s+/).filter(Boolean);
+        const rootNameBlocked = onlyUsers.length && !onlyUsers.some((u) => u === 'root' || u.startsWith('root@'));
+        if (rl === 'yes' && rootNameBlocked) add('ok', 'SSH: Benutzer „root“ gesperrt', `Nur ${onlyUsers.join(', ')} darf sich anmelden. Jeder Versuch mit einem anderen Namen sperrt die Adresse sofort.`);
+        else if (rl === 'yes') add('warn', 'SSH: Root-Anmeldung erlaubt', 'Root darf sich direkt per SSH anmelden. Besser: nur bestimmte Benutzer erlauben (AllowUsers).');
         else if (rl) add('ok', 'SSH: Root-Anmeldung eingeschränkt', `PermitRootLogin ist „${rl}“.`);
         if (s.passwordauthentication === 'yes') add('warn', 'SSH: Anmeldung mit Passwort möglich', 'Passwörter lassen sich per Brute-Force erraten. Nur Schlüssel (PasswordAuthentication no) ist sicherer. fail2ban mildert das Risiko.');
-        else if (s.passwordauthentication) add('ok', 'SSH: nur Schlüssel-Anmeldung', 'Passwörter werden für SSH nicht akzeptiert.');
+        else if (s.passwordauthentication) add('ok', s.kbdinteractiveauthentication === 'yes' ? 'SSH: von außen nur Schlüssel oder Einmal-Code' : 'SSH: nur Schlüssel-Anmeldung', s.kbdinteractiveauthentication === 'yes' ? 'Das Passwort gilt nur lokal. Ohne Schlüssel geht es mit einem Einmal-Code aus dem Tab „SSH“.' : 'Passwörter werden für SSH nicht akzeptiert.');
         if (s.permitemptypasswords === 'yes') add('crit', 'SSH: leere Passwörter erlaubt', 'Konten ohne Passwort könnten sich anmelden.');
         add('info', `SSH lauscht auf Port ${s.port || '22'}`, s.allowusers ? `Erlaubte Benutzer: ${s.allowusers}` : 'Keine Benutzerbeschränkung (AllowUsers) gesetzt.');
         if (audit.emptyPasswords.length) add('crit', 'Konten ohne Passwort', audit.emptyPasswords.join(', '));
-        if (audit.uid0.length > 1) add('warn', 'Mehrere Konten mit Administrator-ID 0', `${audit.uid0.join(', ')} haben die Rechte von root. Prüfe, ob das gewollt ist.`);
+        if (audit.uid0.length > 1) add('info', 'Mehrere Konten mit Administrator-ID 0', `${audit.uid0.join(', ')} haben die Rechte von root.${rootNameBlocked ? ' Per SSH kommt nur ' + onlyUsers.join(', ') + ' herein.' : ' Prüfe, ob das gewollt ist.'}`);
         add(audit.unattended ? 'ok' : 'warn', audit.unattended ? 'Automatische Sicherheits-Updates sind installiert' : 'Keine automatischen Sicherheits-Updates', audit.unattended ? 'Das Paket unattended-upgrades ist installiert.' : 'Updates werden nur eingespielt, wenn du sie unter „Updates & Pakete“ startest.');
       }
       if (fw) {
@@ -107,27 +110,133 @@ export default {
     async function showIpt() { try { const r = await readOp('fw.iptables'); modal({ title: 'iptables-Regeln', lead: 'iptables -S', wide: true, body: h('pre', { class: 'out tall' }, r.text), buttons: [{ label: 'Schließen' }] }); } catch (e) { toast(e.message, 'crit'); } }
 
     // ------------------------------------------------------------ fail2ban
+    // jails: what triggers a ban and how long it lasts; one table of every banned address with multi-select unban
+    const JAIL_TEXT = {
+      'sshd-not-benj': 'SSH mit einem anderen Benutzer als benj', sshd: 'SSH: falscher Schlüssel oder Code für benj', 'web-login': 'Falsches Passwort auf console, ssh, keel, skills oder git',
+      'web-scanner': 'Suche nach Sicherheitslücken (.env, .git, WordPress, PHP)', recidive: 'Wiederholt gesperrte Adressen', manuell: 'Von Hand hier in der Console gesperrt',
+    };
+    const MANUAL_JAIL = 'manuell';
     const f2bBox = h('div', { class: 'grid' });
+    const jailBox = h('div', { class: 'grid s-12' });
+    const unbanBar = h('div', { class: 'bulkbar', 'data-empty': 'true' });
+    let banFilterJails = '';
+    const banTable = dataTable({
+      columns: [
+        { key: 'ip', label: 'Adresse', cls: 'tbl-title mono' },
+        { key: 'jail', label: 'Gesperrt von', fmt: (v) => h('span', { title: JAIL_TEXT[v] || '' }, v) },
+        { key: 'why', label: 'Grund', cls: 'dim wrap', fmt: (v, r) => JAIL_TEXT[r.jail] || '' },
+        { key: 'act', label: '', sortable: false, cls: 'acts', fmt: (v, r) => h('button', { type: 'button', class: 'btn sm', onClick: () => unbanMany([r]) }, 'Entsperren') },
+      ],
+      select: { id: (r) => `${r.jail}|${r.ip}`, onChange: (rows) => renderUnbanBar(rows) },
+      search: true, searchPlaceholder: 'Adresse suchen …', dense: true, sort: { key: 'ip', dir: 'asc' }, pageSize: 100, empty: 'Momentan ist keine Adresse gesperrt.',
+    });
+    function renderUnbanBar(rows) {
+      unbanBar.dataset.empty = String(!rows.length);
+      unbanBar.replaceChildren(...[
+        rows.length ? h('span', null, h('b', null, num(rows.length)), ' ausgewählt') : h('span', { class: 'muted' }, 'Adressen auswählen, um mehrere auf einmal zu entsperren.'),
+        h('span', { class: 'grow' }),
+        rows.length ? h('button', { type: 'button', class: 'btn sm ghost', onClick: () => banTable.clearSelection() }, 'Auswahl aufheben') : null,
+        h('button', { type: 'button', class: 'btn sm primary', disabled: rows.length ? null : '', onClick: () => unbanMany(banTable.selected()) }, `Auswahl entsperren${rows.length ? ` (${num(rows.length)})` : ''}`),
+        h('button', { type: 'button', class: 'btn sm', onClick: () => banDialog() }, icon('ban', 14), 'Adresse sperren')].filter(Boolean));
+    }
+    renderUnbanBar([]);
     panes.f2b.append(f2bBox);
+    f2bBox.append(jailBox, card({ title: 'Gesperrte Adressen', sub: 'Gesperrte Adressen erreichen keinen Port und keine Website dieses Servers, auch nicht über Cloudflare.', span: 12 }, unbanBar, banTable.el));
+    const dur = (s) => (s >= 604800 && s % 604800 === 0 ? `${s / 604800} ${s === 604800 ? 'Woche' : 'Wochen'}` : s >= 86400 ? `${Math.round(s / 86400)} ${s < 172800 ? 'Tag' : 'Tage'}` : s >= 3600 ? `${Math.round(s / 3600)} Std` : `${Math.round(s / 60)} Min`);
     function renderF2b() {
       const f = fw.f2b;
-      if (!f.available) { f2bBox.replaceChildren(h('div', { class: 's-12' }, banner('warn', 'fail2ban ist nicht erreichbar', f.error || 'Der Dienst läuft nicht.'))); return; }
-      f2bBox.replaceChildren(
-        h('div', { class: 's-12 row' }, h('button', { type: 'button', class: 'btn primary', onClick: () => banDialog() }, icon('ban', 15), 'Adresse sperren')),
-        ...f.jails.map((j) => card({ title: j.name, sub: j.file ? `Beobachtet: ${j.file}` : '', span: 6, actions: badge(`${j.currentBanned} gesperrt`, j.currentBanned ? 'warn' : 'ok') },
-          tiles([{ label: 'Fehlversuche aktuell', value: num(j.currentFailed) }, { label: 'Fehlversuche gesamt', value: num(j.totalFailed) }, { label: 'Gesperrt gesamt', value: num(j.totalBanned) }]),
-          h('div', { style: { height: '12px' } }),
-          j.banned.length ? h('div', { class: 'pill-list' }, ...j.banned.map((ip) => h('span', { class: 'pill mono' }, ip, h('button', { type: 'button', title: 'Entsperren', 'aria-label': `${ip} entsperren`, onClick: () => actionDialog({ op: 'f2b.unban', args: { jail: j.name, ip }, title: 'Adresse entsperren', lead: ip, text: `Die Adresse wird im Jail „${j.name}“ freigegeben.`, okLabel: 'Entsperren', success: 'Entsperrt', after: () => setTimeout(load, 500) }) }, icon('x', 13))))) : h('p', { class: 'muted' }, 'Momentan ist keine Adresse gesperrt.'))),
-      );
+      if (!f.available) { jailBox.replaceChildren(h('div', { class: 's-12' }, banner('warn', 'fail2ban ist nicht erreichbar', f.error || 'Der Dienst läuft nicht.'))); banTable.setRows([]); return; }
+      // one rule list instead of a card per jail: what triggers a ban, how long, how many right now
+      const order = ['sshd-not-benj', 'sshd', 'web-login', 'web-scanner', 'recidive', MANUAL_JAIL];
+      const js = f.jails.slice().sort((a, b) => (order.indexOf(a.name) + 99) % 99 - (order.indexOf(b.name) + 99) % 99);
+      jailBox.replaceChildren(card({ title: 'Regeln', sub: 'Wann eine Adresse gesperrt wird. Eine Sperre gilt für alle Ports und Websites, Angreifer bekommen keine Antwort.', span: 12 },
+        h('div', { class: 'rules' }, ...js.map((j) => h('div', { class: 'rule' },
+          h('div', { class: 'rule-t' }, h('b', null, JAIL_TEXT[j.name] || j.name), h('small', null, j.name === MANUAL_JAIL ? `Sperre für ${dur(j.bantime)}` : `Ab ${j.maxretry} ${j.maxretry === 1 ? 'Versuch' : 'Versuchen'} in ${dur(j.findtime)} gesperrt für ${dur(j.bantime)}, Wiederholer länger`)),
+          badge(`${num(j.currentBanned)} gesperrt`, j.currentBanned ? 'warn' : 'ok'))))));
+      const key = f.jails.map((j) => j.name).join(',');
+      if (key !== banFilterJails) banFilterJails = key;
+      banTable.setRows(f.jails.flatMap((j) => j.banned.map((ip) => ({ ip, jail: j.name }))));
+    }
+    async function unbanMany(rows) {
+      if (!rows.length) return;
+      const r = await actionDialog({ op: 'f2b.unban-many', args: { items: rows.map((x) => ({ jail: x.jail, ip: x.ip })) }, title: rows.length === 1 ? `${rows[0].ip} entsperren?` : `${num(rows.length)} Adressen entsperren?`, text: 'Sie können den Server danach sofort wieder erreichen. Greifen sie weiter an, sperrt fail2ban sie erneut.', okLabel: 'Entsperren', success: (x) => `${num(x.unbanned)} entsperrt` });
+      if (r) { banTable.clearSelection(); setTimeout(load, 400); }
     }
     function banDialog(ip0 = '') {
-      const jails = (fw.f2b.jails || []).map((j) => [j.name, j.name]);
-      return actionDialog({ op: 'f2b.ban', args: (v) => ({ jail: v.jail, ip: v.ip.trim() }), title: 'Adresse sperren', lead: 'fail2ban', fields: [{ name: 'jail', label: 'Jail', type: 'select', value: (jails.find((x) => x[0] === 'sshd') || jails[0] || [''])[0], options: jails }, { name: 'ip', label: 'IP-Adresse', type: 'text', value: ip0, placeholder: '203.0.113.7' }], okLabel: 'Sperren', danger: true, success: 'Adresse gesperrt', after: () => setTimeout(load, 500) });
+      return actionDialog({ op: 'f2b.ban-many', args: (v) => ({ jail: MANUAL_JAIL, ips: v.ip.split(/[\s,;]+/).filter(Boolean) }), title: 'Adressen sperren', text: 'Eine oder mehrere Adressen, getrennt durch Leerzeichen oder Zeilen. Gesperrt für 4 Wochen auf allen Ports und Websites.', fields: [{ name: 'ip', label: 'IP-Adressen', type: 'textarea', value: ip0, placeholder: '203.0.113.7' }], validate: (v) => (v.ip.trim() ? null : 'Bitte mindestens eine Adresse eingeben.'), okLabel: 'Sperren', danger: true, success: banSuccess, after: () => setTimeout(() => { load(); if (attD) loadAtt(); }, 400) });
     }
+    const banSuccess = (x) => `${num(x.banned)} gesperrt${x.skipped && x.skipped.length ? `, ${num(x.skipped.length)} übersprungen (eigene oder geschützte Adresse)` : ''}`;
+
+    // ------------------------------------------------------------ attackers: every failing address from SSH and the websites
+    let attD = null; let attHours = 24;
+    const attBox = h('div');
+    const banBar = h('div', { class: 'bulkbar', 'data-empty': 'true' });
+    const banable = (r) => !r.banned.length && !r.own && !r.protected;
+    const KIND = [['ssh', 'SSH', 'c8'], ['login', 'Web-Login', 'c4'], ['scan', 'Scanner', 'c9']];
+    const attTable = dataTable({
+      columns: [
+        { key: 'ip', label: 'Adresse', cls: 'tbl-title mono' },
+        { key: 'count', label: 'Versuche', align: 'r', fmt: (v) => num(v) },
+        { key: 'kind', label: 'Art', sortable: false, fmt: (v, r) => h('span', { class: 'kindchips' }, ...KIND.filter(([k]) => r[k]).map(([k, l]) => badge(`${l} ${num(r[k])}`, k === 'ssh' ? 'crit' : k === 'login' ? 'warn' : 'info'))) },
+        { key: 'users', label: 'Probierte Benutzer', cls: 'wrap dim', fmt: (v) => v.join(', ') },
+        { key: 'last', label: 'Zuletzt', align: 'r', fmt: (v) => rel(v) },
+        { key: 'state', label: 'Status', sort: (r) => (r.own ? 0 : r.protected ? 1 : r.banned.length ? 3 : 2), fmt: (v, r) => (r.own ? badge('deine Adresse', 'ok') : r.protected ? badge('geschützt', 'info') : r.banned.length ? badge(`gesperrt (${r.banned.join(', ')})`, 'warn') : badge('offen', 'crit')) },
+        { key: 'act', label: '', sortable: false, cls: 'acts', fmt: (v, r) => (banable(r) ? h('button', { type: 'button', class: 'btn sm', onClick: () => banMany([r.ip]) }, icon('ban', 13), 'Sperren') : null) },
+      ],
+      select: { id: (r) => r.ip, disabled: (r) => !banable(r), onChange: (rows) => renderBanBar(rows) },
+      search: true, searchPlaceholder: 'Adresse oder Benutzer suchen …', dense: true, sort: { key: 'last', dir: 'desc' }, pageSize: 50, empty: 'Keine Fehlversuche in diesem Zeitraum.',
+      filters: [{ label: 'Nicht gesperrt', fn: (r) => !r.banned.length }, { label: 'Alle', fn: () => true }, { label: 'Gesperrt', fn: (r) => r.banned.length > 0 }],
+    });
+    function renderBanBar(rows) {
+      const open = attD ? attD.list.filter(banable) : [];
+      banBar.dataset.empty = String(!rows.length);
+      banBar.replaceChildren(...[
+        rows.length ? h('span', null, h('b', null, num(rows.length)), ' ausgewählt') : h('span', { class: 'muted' }, open.length ? `${num(open.length)} Adressen mit Fehlversuchen sind noch nicht gesperrt.` : 'Alle angreifenden Adressen sind gesperrt.'),
+        h('span', { class: 'grow' }),
+        rows.length ? h('button', { type: 'button', class: 'btn sm ghost', onClick: () => attTable.clearSelection() }, 'Auswahl aufheben') : null,
+        rows.length ? h('button', { type: 'button', class: 'btn sm danger solid', onClick: () => banMany(attTable.selected().map((r) => r.ip)) }, icon('ban', 14), `Auswahl sperren (${num(rows.length)})`) : null,
+        h('button', { type: 'button', class: `btn sm ${rows.length ? '' : 'danger solid'}`, disabled: open.length ? null : '', onClick: () => banMany(open.map((r) => r.ip)) }, `Alle offenen sperren${open.length ? ` (${num(open.length)})` : ''}`)].filter(Boolean));
+    }
+    async function banMany(ips) {
+      if (!ips.length) return;
+      const r = await actionDialog({ op: 'f2b.ban-many', args: { jail: MANUAL_JAIL, ips }, title: ips.length === 1 ? `${ips[0]} sperren?` : `${num(ips.length)} Adressen sperren?`, text: 'Gesperrt für 4 Wochen auf allen Ports und Websites, ohne Antwort. Deine eigenen Adressen werden nie gesperrt.', danger: true, okLabel: ips.length === 1 ? 'Sperren' : `${num(ips.length)} sperren`, success: banSuccess });
+      if (r) { attTable.clearSelection(); setTimeout(() => { loadAtt(); load(); }, 400); }
+    }
+    async function loadAtt() {
+      if (!attD) attBox.replaceChildren(h('p', { class: 'muted loading' }, 'Lade …'));
+      try {
+        attD = await readOp('sec.failed', { hours: attHours });
+        if (!attBox.contains(attTable.el)) {
+          attBox.replaceChildren(card({ title: 'Angreifende Adressen', sub: 'Fehlgeschlagene SSH-Anmeldungen, falsche Passwörter auf den Websites und Suche nach Sicherheitslücken.', span: 12, actions: segmented([[24, '24 Std'], [168, '7 Tage'], [720, '30 Tage']], attHours, (v) => { attHours = v; loadAtt(); }).el }, banBar, attTable.el));
+        }
+        attTable.setRows(attD.list);
+        renderBanBar(attTable.selected());
+      } catch (e) { attBox.replaceChildren(h('p', { class: 'err' }, e.message)); }
+    }
+    panes.att.append(attBox);
 
     // ------------------------------------------------------------ SSH attacks
     const sshBox = h('div');
-    panes.ssh.append(sshBox);
+    // single-use login code for a laptop without the SSH key
+    const codeOut = h('div');
+    let codeMin = 10; let codeTimer = 0;
+    const codeCard = card({ title: 'Anmelden ohne SSH-Schlüssel', sub: 'Ein Code für genau eine Anmeldung als benj, z. B. von einem fremden Laptop. 3 falsche Eingaben sperren die Adresse.', span: 12,
+      actions: [segmented([[10, '10 Min'], [30, '30 Min'], [60, '60 Min']], codeMin, (v) => { codeMin = v; }).el, h('button', { type: 'button', class: 'btn sm primary', onClick: makeCode }, icon('key', 14), 'Code erstellen')] }, codeOut);
+    async function makeCode() {
+      const r = await actionDialog({ op: 'ssh.code', args: { minutes: codeMin }, title: 'Einmal-Code erstellen?', text: `Der Code gilt ${codeMin} Minuten für eine einzige SSH-Anmeldung als benj. Ein älterer Code wird dadurch ungültig.`, okLabel: 'Erstellen', success: 'Code erstellt' });
+      if (!r) return;
+      const copy = (txt, b) => navigator.clipboard.writeText(txt).then(() => { b.textContent = 'Kopiert'; setTimeout(() => { b.textContent = 'Kopieren'; }, 1400); }, () => toast('Kopieren ging nicht. Bitte markieren und kopieren.', 'warn'));
+      const left = h('span', { class: 'muted' });
+      const tick = () => { const s = Math.max(0, Math.round((r.until - Date.now()) / 1000)); left.textContent = s ? `noch ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} gültig` : 'abgelaufen'; if (!s) clearInterval(codeTimer); };
+      clearInterval(codeTimer); tick(); codeTimer = setInterval(tick, 1000);
+      const b1 = h('button', { type: 'button', class: 'btn sm', onClick: (e) => copy(r.code, e.currentTarget) }, 'Kopieren');
+      const b2 = h('button', { type: 'button', class: 'btn sm', onClick: (e) => copy(r.command, e.currentTarget) }, 'Kopieren');
+      codeOut.replaceChildren(h('div', { class: 'codebox' }, h('span', { class: 'big', 'aria-label': `Code ${r.code.split('').join(' ')}` }, r.code), b1, left, h('span', { class: 'grow' }),
+        h('button', { type: 'button', class: 'btn sm ghost', onClick: async () => { const x = await actionDialog({ op: 'ssh.code-off', args: {}, title: 'Code löschen?', text: 'Der Code funktioniert danach nicht mehr.', okLabel: 'Löschen', danger: true, success: 'Code gelöscht' }); if (x) { clearInterval(codeTimer); codeOut.replaceChildren(); } } }, 'Code löschen')),
+        h('p', { class: 'muted', style: { marginTop: '10px' } }, 'Auf dem Laptop eingeben und bei „Password:“ den Code eintippen:'), h('div', { class: 'row' }, h('pre', { class: 'out', style: { margin: 0, flex: '1' } }, r.command), b2));
+    }
+    ctx.own({ destroy: () => clearInterval(codeTimer) });
+    panes.ssh.append(h('div', { class: 'grid', style: { marginBottom: '16px' } }, codeCard), sshBox);
     async function loadSsh() {
       sshBox.replaceChildren(h('p', { class: 'muted loading' }, 'Lade …'));
       try { sshD = await readOp('auth.ssh', { hours }); renderSsh(); } catch (e) { sshBox.replaceChildren(h('p', { class: 'err' }, e.message)); }
@@ -163,7 +272,7 @@ export default {
     });
     panes.ports.append(card({ title: 'Lauschende Ports', sub: '„Öffentlich“ heißt: das Programm nimmt Verbindungen von außen an. Ob sie die Firewall passieren, siehst du unter „Firewall“.', span: 12 }, portTable.el));
 
-    root.append(h('div', { class: 'grid' }, mk('c', 'Sicherheits-Check', 'c1', 'shieldok'), mk('f', 'Firewall', 'c2', 'shield'), mk('b', 'fail2ban', 'c4', 'ban'), mk('p', 'Öffentliche Ports', 'c9', 'network'), h('div', { class: 's-12' }, t.el, panes.check, panes.fw, panes.f2b, panes.ssh, panes.ports)));
+    root.append(h('div', { class: 'grid' }, mk('c', 'Sicherheits-Check', 'c1', 'shieldok'), mk('f', 'Firewall', 'c2', 'shield'), mk('b', 'Gesperrte Adressen', 'c4', 'ban'), mk('p', 'Öffentliche Ports', 'c9', 'network'), h('div', { class: 's-12' }, t.el, panes.check, panes.att, panes.f2b, panes.fw, panes.ssh, panes.ports)));
     for (const k of ['check', 'fw', 'f2b']) panes[k].append(h('p', { class: 'muted loading' }, 'Lade …'));
 
     function render() {
@@ -194,6 +303,6 @@ export default {
     }
     ctx.every(() => { if (!document.hidden) load(); }, 60_000);
     load();
-    void emptyState; void tFull; void B; void trigger; void menu;
+    void emptyState; void tFull; void B; void trigger; void menu; void tiles;
   },
 };

@@ -87,8 +87,27 @@ export function donutCard({ title, sub, span = 4, ...opts }) {
  * columns: [{ key, label, align, fmt(value,row) -> string|Node, sort(row) -> comparable, title, cls }]
  * returns { el, setRows(rows) }
  */
-export function dataTable({ columns, search = false, searchPlaceholder = 'Suchen …', pageSize = 100, sort: initial, empty = 'Keine Einträge.', rowClass, dense = false, filters, onRow, tools } = {}) {
-  const state = { rows: [], key: initial ? initial.key : null, dir: initial ? initial.dir : 'desc', q: '', limit: pageSize, filter: null };
+export function dataTable({ columns, search = false, searchPlaceholder = 'Suchen …', pageSize = 100, sort: initial, empty = 'Keine Einträge.', rowClass, dense = false, filters, onRow, tools, select } = {}) {
+  const state = { rows: [], key: initial ? initial.key : null, dir: initial ? initial.dir : 'desc', q: '', limit: pageSize, filter: null, visible: [] };
+  // optional multi-select: select = { id: (row) => key, disabled?: (row) => bool, onChange?: (rows) => void }
+  const picked = new Set();
+  let allBox = null;
+  if (select) {
+    const can = (r) => !(select.disabled && select.disabled(r));
+    const emit = () => { const rows = state.rows.filter((r) => picked.has(select.id(r))); if (select.onChange) select.onChange(rows); syncAll(); };
+    const syncAll = () => {
+      const pool = state.visible.filter(can); const n = pool.filter((r) => picked.has(select.id(r))).length;
+      allBox.checked = !!pool.length && n === pool.length; allBox.indeterminate = n > 0 && n < pool.length;
+    };
+    allBox = h('input', { type: 'checkbox', class: 'sel', 'aria-label': 'Alle angezeigten auswählen', onClick: (e) => { e.stopPropagation(); const on = allBox.checked; for (const r of state.visible.filter(can)) { if (on) picked.add(select.id(r)); else picked.delete(select.id(r)); } render(); emit(); } });
+    columns = [{ key: '_sel', label: allBox, sortable: false, cls: 'selcol', fmt: (v, r) => {
+      const id = select.id(r);
+      const b = h('input', { type: 'checkbox', class: 'sel', 'aria-label': `${id} auswählen`, disabled: can(r) ? null : '', onClick: (e) => { e.stopPropagation(); if (b.checked) picked.add(id); else picked.delete(id); b.closest('tr').classList.toggle('picked', b.checked); emit(); } });
+      b.checked = picked.has(id);
+      return b;
+    } }, ...columns];
+    state.syncAll = syncAll; state.emit = emit;
+  }
   const thead = h('tr');
   const tbody = h('tbody');
   const more = h('button', { type: 'button', class: 'btn ghost more' });
@@ -136,10 +155,11 @@ export function dataTable({ columns, search = false, searchPlaceholder = 'Suchen
         return (typeof x === 'string' ? x.localeCompare(y, 'de') : x - y) * m;
       });
     }
+    state.visible = rows;
     cells.forEach((th, i) => { th.dataset.dir = columns[i].key === state.key ? state.dir : ''; th.setAttribute('aria-sort', columns[i].key === state.key ? (state.dir === 'asc' ? 'ascending' : 'descending') : 'none'); });
     const shown = rows.slice(0, state.limit);
     tbody.replaceChildren(...shown.map((r) => {
-      const tr = h('tr', { class: rowClass ? rowClass(r) : '' }, ...columns.map((c) => {
+      const tr = h('tr', { class: `${rowClass ? rowClass(r) : ''}${select && picked.has(select.id(r)) ? ' picked' : ''}` }, ...columns.map((c) => {
         const v = c.fmt ? c.fmt(r[c.key], r) : r[c.key];
         return h('td', { class: `${c.align === 'r' ? 'r' : ''} ${c.cls || ''}` }, v == null || v === '' ? '–' : v);
       }));
@@ -151,9 +171,22 @@ export function dataTable({ columns, search = false, searchPlaceholder = 'Suchen
     more.style.display = left > 0 ? '' : 'none';
     setText(more, `${num(left)} weitere anzeigen`);
     if (info) setText(info, `${num(rows.length)} von ${num(state.rows.length)}`);
+    if (select) state.syncAll();
   }
 
-  return { el, setRows(rows) { state.rows = rows; render(); }, render, get count() { return state.rows.length; } };
+  return {
+    el, render, get count() { return state.rows.length; },
+    setRows(rows) {
+      state.rows = rows;
+      if (select) { const ids = new Set(rows.map(select.id)); for (const id of [...picked]) if (!ids.has(id)) picked.delete(id); }
+      render(); if (select) state.emit();
+    },
+    /** selected rows (only with `select`) */
+    selected() { return select ? state.rows.filter((r) => picked.has(select.id(r))) : []; },
+    /** rows that pass the current filter and search */
+    visible() { return state.visible.slice(); },
+    clearSelection() { picked.clear(); render(); if (select) state.emit(); },
+  };
 }
 
 // ------------------------------------------------------------------ small form widgets
